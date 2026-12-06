@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "静态资源缓存",
-  "version": "1.9.2",
+  "version": "1.10.0",
   "description": "把指定站点的静态 JS/CSS/字体保存到本地。图片保持站点原有加载方式，避免影响验证码。",
   "minimum_chrome_version": "140",
   "icons": {

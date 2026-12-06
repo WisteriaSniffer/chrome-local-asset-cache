@@ -477,3 +477,129 @@ test('editing a target list does not overwrite a note renamed elsewhere', async 
   await assert.rejects(evaluate(ctx, `storeShareRule({fingerprint:'${FP}',targets:['${ORIGIN}'],note:'my rename'}, {fingerprint:'${FP}',targets:['${ORIGIN}','${SOURCE}'],note:'old'})`), /备注已被修改/);
   assert.deepEqual(env.store.shareRules[0].targets, [ORIGIN, SOURCE]);
 });
+
+test('new group input generates unique identifiers without inspecting any site', () => {
+  const env = environment(); const ctx = env.context();
+  ctx.targetText = `${ORIGIN}\n${SOURCE}`;
+  evaluate(ctx, "$('rule-fingerprint').value='';$('rule-targets').value=targetText;$('rule-note').value='qt-new';");
+  const first = evaluate(ctx, 'parseRule()'), second = evaluate(ctx, 'parseRule()');
+  assert.match(first.fingerprint, /^[0-9a-f]{32}$/);
+  assert.notEqual(first.fingerprint, second.fingerprint);
+  assert.equal(first.generated, true);
+  assert.equal(first.newGroup, true);
+  assert.equal(first.note, 'qt-new');
+  assert.equal(env.store.shareRules, undefined, 'generating an identifier must not save a draft');
+});
+
+test('selecting an old fingerprint uses it unchanged and does not generate an identifier', () => {
+  const ctx = environment().context();
+  ctx.crypto = { randomUUID() { throw new Error('must not generate'); } };
+  evaluate(ctx, `$('rule-fingerprint').value='${FP}';$('rule-targets').value='${ORIGIN}';$('rule-note').value='';`);
+  const rule = evaluate(ctx, 'parseRule()');
+  assert.equal(rule.fingerprint, FP);
+  assert.equal(rule.generated, undefined);
+});
+
+test('new groups are stored independently from actual build fingerprints and keep their display name', async () => {
+  const group = '1234567890abcdef1234567890abcdef';
+  const env = environment({ [`seen:${SOURCE}/js/a.${FP}.js`]: 1, [`seen:${SOURCE}/js/b.${FP}.js`]: 1 }); const ctx = env.context();
+  await evaluate(ctx, `storeShareRule({fingerprint:'${group}',targets:['${ORIGIN}','${SOURCE}'],note:'qt-new',generated:true,newGroup:true})`);
+  assert.equal(env.store.shareRules[0].generated, true);
+  assert.equal(env.store.fingerprintNames[group], 'qt-new');
+  const site = await evaluate(ctx, `getState().then(({sites})=>sites.find(site=>site.origin==='${SOURCE}'))`);
+  assert.equal(site.groupFingerprint, group);
+  assert.equal(site.fingerprint, FP);
+});
+
+test('joining an existing generated group appends targets without creating another group', async () => {
+  const group = '1234567890abcdef1234567890abcdef';
+  const env = environment({ shareRules: [{ fingerprint: group, generated: true, targets: [SOURCE] }], fingerprintNames: { [group]: 'qt-new' } });
+  const result = await evaluate(env.context(), `storeShareRule({fingerprint:'${group}',targets:['${ORIGIN}'],note:''})`);
+  assert.equal(env.store.shareRules.length, 1);
+  assert.deepEqual(env.store.shareRules[0].targets, [SOURCE, ORIGIN]);
+  assert.equal(result.rule.generated, true);
+  assert.equal(env.store.fingerprintNames[group], 'qt-new');
+});
+
+test('generated groups share files even when sites have no uniform build hash', async () => {
+  const group = '1234567890abcdef1234567890abcdef';
+  const sourceUrl = `${SOURCE}/js/app.js`, targetUrl = `${ORIGIN}/js/app.js`;
+  const env = environment({ shareRules: [{ fingerprint: group, generated: true, targets: [SOURCE, ORIGIN] }],
+    [`map:${sourceUrl}`]: 'source.js', 'fileMeta:source.js': { sha256: 'test', size: 1 } }); const ctx = env.context();
+  assert.equal(await evaluate(ctx, 'applyShareRules(dir)'), 1);
+  assert.equal(env.store[`map:${targetUrl}`], 'source.js');
+  assert.equal(env.store[`shareGroup:${ORIGIN}`], group);
+  assert.equal(env.store[`shareFingerprint:${ORIGIN}`], undefined, 'random group ID is not a build hash');
+  assert.equal(env.store[`shared:${targetUrl}`].generated, true);
+  assert.equal(env.rules.length, 1);
+});
+
+test('generated groups use the source build hash for upgrade protection instead of their random ID', async () => {
+  const group = '1234567890abcdef1234567890abcdef';
+  const sourceUrls = ['a', 'b'].map((name) => `${SOURCE}/js/${name}.${FP}.js`);
+  const env = environment({ shareRules: [{ fingerprint: group, generated: true, targets: [SOURCE, ORIGIN] }],
+    ...Object.fromEntries(sourceUrls.map((url, index) => [`map:${url}`, `source-${index}.js`])),
+    'fileMeta:source-0.js': { sha256: 'a', size: 1 }, 'fileMeta:source-1.js': { sha256: 'b', size: 1 } });
+  await evaluate(env.context(), 'applyShareRules(dir)');
+  assert.equal(env.store[`shareFingerprint:${ORIGIN}`], FP);
+  assert.equal(env.store[`shareGroup:${ORIGIN}`], group);
+  const bg = env.context(true);
+  await evaluate(bg, 'migrated');
+  for (const url of sourceUrls) await evaluate(bg, `recordAsset({url:'${url.replace(SOURCE, ORIGIN)}',tabId:-1})`);
+  assert.equal(env.store[`stale:${ORIGIN}`], false);
+  assert.equal(env.rules.length, 2);
+  for (const name of ['one', 'two', 'three']) await evaluate(bg, `recordAsset({url:'${ORIGIN}/js/${name}.aaaaaaaaaaaaaaaa.js',tabId:-1})`);
+  assert.equal(env.store[`stale:${ORIGIN}`], true);
+  assert.equal(env.store[`shareBlocked:${ORIGIN}`], group);
+  assert.equal(env.store[`shareGroup:${ORIGIN}`], undefined);
+  assert.equal(env.rules.length, 0);
+});
+
+test('generated group sources stay inside the chosen group and prefer a matching known build', () => {
+  const ctx = environment().context();
+  ctx.sites = [
+    { origin: ORIGIN, fingerprint: FP, observedFingerprint: FP },
+    { origin: SOURCE, fingerprint: FP, cached: 2 },
+    { origin: 'http://203.0.113.10', fingerprint: 'aaaaaaaaaaaaaaaa', cached: 100 },
+    { origin: 'http://203.0.113.20', fingerprint: FP, cached: 1000 },
+  ];
+  const source = evaluate(ctx, `shareSource(sites,'${ORIGIN}','random',['${ORIGIN}','${SOURCE}','http://203.0.113.10'])`);
+  assert.equal(source.origin, SOURCE);
+  assert.equal(evaluate(ctx, `incompatibleShare({generated:true,fingerprint:'random'},{fingerprint:'aaaaaaaaaaaaaaaa'},{fingerprint:'${FP}'})`), true);
+});
+
+test('deleting a generated group clears expected build tracking while keeping self-downloaded files', async () => {
+  const group = '1234567890abcdef1234567890abcdef';
+  const shared = `${ORIGIN}/js/shared.js`, own = `${ORIGIN}/js/own.js`;
+  const env = environment({ shareRules: [{ fingerprint: group, generated: true, targets: [ORIGIN, SOURCE] }],
+    [`map:${shared}`]: 'shared.js', [`shared:${shared}`]: { fingerprint: group, generated: true, source: SOURCE },
+    [`map:${own}`]: 'own.js', [`shareFingerprint:${ORIGIN}`]: FP, [`shareGroup:${ORIGIN}`]: group });
+  await evaluate(env.context(), `deleteRule('${group}')`);
+  assert.equal(env.store[`map:${shared}`], undefined);
+  assert.equal(env.store[`map:${own}`], 'own.js');
+  assert.equal(env.store[`shareFingerprint:${ORIGIN}`], undefined);
+  assert.equal(env.store[`shareGroup:${ORIGIN}`], undefined);
+});
+
+test('a site cannot silently join a second explicit group', async () => {
+  const group = '1234567890abcdef1234567890abcdef';
+  const env = environment({ shareRules: [{ fingerprint: FP, targets: [ORIGIN] }] });
+  await assert.rejects(evaluate(env.context(), `storeShareRule({fingerprint:'${group}',targets:['${ORIGIN}'],note:'new',generated:true,newGroup:true})`), /已属于/);
+  assert.equal(env.store.shareRules.length, 1);
+  assert.equal(env.store.fingerprintNames, undefined);
+});
+
+test('clearing a generated group uses group membership rather than matching unrelated build hashes', async () => {
+  const group = '1234567890abcdef1234567890abcdef', other = 'http://203.0.113.30';
+  const url = (origin, part) => `${origin}/js/${part}.${FP}.js`;
+  const env = environment({ siteOrigins: [SOURCE, ORIGIN, other],
+    shareRules: [{ fingerprint: group, generated: true, targets: [SOURCE, ORIGIN] }],
+    ...Object.fromEntries([SOURCE, ORIGIN, other].flatMap((origin) => ['a', 'b'].map((part) => [`map:${url(origin, part)}`, 'common.js']))) });
+  env.files.set('common.js', new Uint8Array([1]));
+  const ctx = env.context(); evaluate(ctx, 'getCacheDir=async()=>dir;');
+  await evaluate(ctx, `getState().then(({sites})=>clearBuild(sites.find(site=>site.origin==='${SOURCE}')))`);
+  assert.equal(env.store[`map:${url(SOURCE, 'a')}`], undefined);
+  assert.equal(env.store[`map:${url(ORIGIN, 'a')}`], undefined);
+  assert.equal(env.store[`map:${url(other, 'a')}`], 'common.js');
+  assert.equal(env.files.size, 1);
+});

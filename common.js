@@ -143,12 +143,14 @@ export async function getState() {
   const sites = (await getOrigins()).map((origin) => {
     const files = Object.keys(map).filter(inSite(origin));
     const waiting = pending.filter(inSite(origin));
+    const group = (all.shareRules || []).find((rule) => rule.generated && rule.targets.includes(origin));
     return {
       origin,
       files,
       cached: files.length,
       pending: waiting,
       fingerprint: fingerprintOf([...files, ...waiting]),
+      groupFingerprint: group?.fingerprint || null,
       observedFingerprint: fingerprintOf(seen.filter(inSite(origin))),
       stale: Boolean(all[`stale:${origin}`]),
       enabled: !all[`siteOff:${origin}`],
@@ -166,13 +168,14 @@ export async function resetSiteState(origin) {
   await chrome.storage.local.set({ [key]: epoch + 1 });
   await clearRules(origin);
   await removeKeys(`map:${origin}/`, `seen:${origin}/`, `shared:${origin}/`);
-  await chrome.storage.local.remove(`shareFingerprint:${origin}`);
+  await chrome.storage.local.remove([`shareFingerprint:${origin}`, `shareGroup:${origin}`]);
 }
 
 // 调用者必须持有 cache-state 锁。
 export async function invalidateSiteState(origin, keepUrls = []) {
-  const key = `shareFingerprint:${origin}`;
-  const { [key]: fingerprint } = await chrome.storage.local.get(key);
+  const key = `shareFingerprint:${origin}`, groupKey = `shareGroup:${origin}`;
+  const values = await chrome.storage.local.get([key, groupKey]);
+  const fingerprint = values[groupKey] || values[key];
   await chrome.storage.local.set({ [`stale:${origin}`]: true, ...(fingerprint && { [`shareBlocked:${origin}`]: fingerprint }) });
   await resetSiteState(origin);
   if (keepUrls.length) await chrome.storage.local.set(Object.fromEntries(keepUrls.map((url) => [`seen:${url}`, 1])));

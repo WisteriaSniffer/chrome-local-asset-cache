@@ -144,7 +144,7 @@ try {
   const fingerprint = '9ad31e451eb3dc38';
   const oldSharedUrl = `${origin}/shared.${fingerprint}.js`;
   const ownUrl = `${origin}/next/js/app.js`;
-  await manager.evaluate(async ({ origin, oldSharedUrl, ownUrl, fingerprint }) => {
+  await manager.evaluate(async ({ origin, sharedTarget, oldSharedUrl, ownUrl, fingerprint }) => {
     const all = await chrome.storage.local.get(null);
     const file = all[`map:${ownUrl}`];
     await chrome.storage.local.set({ shareRules: [{ fingerprint, targets: [origin, sharedTarget] }],
@@ -157,12 +157,12 @@ try {
   await manager.waitForFunction(() => document.querySelector('.rule-edit'));
   assert.ok((await manager.locator('.chips').innerText()).includes(sharedTarget));
   await manager.locator('.rule-edit').click();
-  assert.equal(await manager.locator('#rule-fingerprint').evaluate((input) => input.readOnly), true);
+  assert.equal(await manager.locator('#rule-fingerprint').isDisabled(), true);
   assert.equal(await manager.locator('#rule-targets').inputValue(), `${origin}\n${sharedTarget}`);
   assert.equal(await manager.locator('#rule-save').innerText(), '保存修改');
   await manager.locator('#rule-targets').fill(editedOrigin);
   await manager.locator('#rule-cancel').click();
-  assert.equal(await manager.locator('#rule-fingerprint').evaluate((input) => input.readOnly), false);
+  assert.equal(await manager.locator('#rule-fingerprint').isDisabled(), false);
   assert.equal(await manager.locator('#rule-targets').inputValue(), '');
   const afterCancel = await manager.evaluate(() => chrome.storage.local.get('shareRules'));
   assert.equal(afterCancel.shareRules[0].targets[0], origin);
@@ -214,15 +214,50 @@ try {
   await page.waitForFunction(() => window.classicVersion === 2 && window.moduleOK === 42);
   assert.equal(requests.get('/next/js/app.js'), afterRebuild, 'rebuilt cache should serve the new version');
   console.log('rebuilt cache serves the new version');
-  const buildPages = await Promise.all(buildOrigins.map(async (item) => {
-    const buildPage = await context.newPage();
-    await buildPage.goto(item, { waitUntil: 'load' });
-    return buildPage;
-  }));
+  // 新分组无需打开站点或读取资源；旧分组直接下拉选择后追加站点。
+  const groupRequestsBefore = [...buildHits.values()].reduce((sum, count) => sum + count, 0);
+  await manager.locator('#rule-fingerprint').selectOption('');
+  await manager.locator('#rule-note').fill('qt-new');
+  await manager.locator('#rule-targets').fill(buildOrigins[0]);
+  await manager.locator('#rule-save').click();
+  await manager.waitForFunction(() => document.getElementById('status').textContent.startsWith('规则已保存') && !document.getElementById('update').disabled);
+  const afterNewGroup = await manager.evaluate(() => chrome.storage.local.get(['shareRules', 'fingerprintNames']));
+  const newGroup = afterNewGroup.shareRules.find((rule) => afterNewGroup.fingerprintNames[rule.fingerprint] === 'qt-new');
+  assert.match(newGroup.fingerprint, /^[0-9a-f]{32}$/);
+  assert.equal(newGroup.generated, true);
+  assert.notEqual(newGroup.fingerprint, BUILD);
+  assert.deepEqual(newGroup.targets, [buildOrigins[0]]);
+  assert.equal([...buildHits.values()].reduce((sum, count) => sum + count, 0), groupRequestsBefore);
+  await manager.locator('#rule-fingerprint').selectOption(newGroup.fingerprint);
+  assert.equal(await manager.locator('#rule-note').inputValue(), 'qt-new');
+  await manager.locator('#rule-targets').fill(buildOrigins[1]);
+  await manager.locator('#rule-save').click();
+  await manager.waitForFunction(async ({ fingerprint, origin }) => {
+    const { shareRules = [] } = await chrome.storage.local.get('shareRules');
+    return shareRules.find((rule) => rule.fingerprint === fingerprint)?.targets.includes(origin) && !document.getElementById('update').disabled;
+  }, { fingerprint: newGroup.fingerprint, origin: buildOrigins[1] });
+  const afterJoin = await manager.evaluate(() => chrome.storage.local.get('shareRules'));
+  assert.deepEqual(afterJoin.shareRules.find((rule) => rule.fingerprint === newGroup.fingerprint).targets, buildOrigins);
+  assert.equal(afterJoin.shareRules.length, afterNewGroup.shareRules.length);
+  assert.equal([...buildHits.values()].reduce((sum, count) => sum + count, 0), groupRequestsBefore);
+  console.log('group creation: ID generated locally; existing dropdown group reused without any site requests');
+  const buildPages = [await context.newPage()];
+  await buildPages[0].goto(buildOrigins[0], { waitUntil: 'load' });
   await update();
+  const hitsBeforeJoiningSite = buildHits.get(`/js/a.${BUILD}.js`);
+  buildPages.push(await context.newPage());
+  await buildPages[1].goto(buildOrigins[1], { waitUntil: 'load' });
+  await buildPages[1].waitForFunction(() => window.loaded === 2);
+  assert.equal(buildHits.get(`/js/a.${BUILD}.js`), hitsBeforeJoiningSite, 'a generated group must serve shared cached files');
+  const groupState = await manager.evaluate(() => chrome.storage.local.get(null));
+  assert.equal(groupState[`shareGroup:${buildOrigins[1]}`], newGroup.fingerprint);
+  assert.equal(groupState[`shareFingerprint:${buildOrigins[1]}`], BUILD);
+  console.log('generated group sharing: files served from cache; group ID kept separate from real build hash');
   const ruleCount = async () => (await manager.evaluate(() => chrome.declarativeNetRequest.getDynamicRules())).length;
   assert.equal(await ruleCount(), 8);
   const fileCount = (await fs.readdir(path.join(extension, 'cache'))).length;
+  const groupDiskFiles = await manager.evaluate((origins) => chrome.storage.local.get(null).then((state) =>
+    [...new Set(Object.entries(state).filter(([key]) => origins.some((origin) => key.startsWith(`map:${origin}/`))).map(([, file]) => file))]), buildOrigins);
   const buildRow = manager.locator('.site').filter({ has: manager.getByText(buildOrigins[0], { exact: true }) });
   const plainRow = manager.locator('.site').filter({ has: manager.getByText(origin, { exact: true }) });
   assert.equal(await plainRow.locator('.site-clear').count(), 1, 'a site without a fingerprint can still be cleared');
@@ -239,7 +274,7 @@ try {
   await confirmBar.getByRole('button', { name: '确认清空' }).click();
   await manager.waitForFunction(() => document.getElementById('status').textContent.startsWith('已清空') && !document.getElementById('update').disabled);
   assert.equal(await ruleCount(), 4, 'the other site keeps its rules');
-  assert.equal((await fs.readdir(path.join(extension, 'cache'))).length, fileCount - 4, 'cleared files are removed from disk');
+  assert.equal((await fs.readdir(path.join(extension, 'cache'))).length, fileCount - groupDiskFiles.length, 'cleared files are removed from disk');
   const clearedState = await manager.evaluate(() => window.__cacheTest.getState());
   assert.equal(clearedState.sites.find((item) => item.origin === origin).cached, 4);
   for (const item of buildOrigins) {

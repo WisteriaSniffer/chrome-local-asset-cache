@@ -483,10 +483,16 @@ async function addRule(url, file, snapshot, metadata, shared = null) {
     };
     await chrome.declarativeNetRequest.updateDynamicRules({ removeRuleIds: existing.map((r) => r.id), addRules: [rule] });
     try {
+      const expectedBuild = shared?.generated ? shared.buildFingerprint : shared?.fingerprint;
       await chrome.storage.local.set({
         [`map:${url}`]: file, [`fileMeta:${file}`]: metadata, [`stale:${origin}`]: false,
-        ...(shared && { [`shared:${url}`]: { fingerprint: shared.fingerprint, source: shared.sourceOrigin }, [`shareFingerprint:${origin}`]: shared.fingerprint }),
+        ...(shared && {
+          [`shared:${url}`]: { fingerprint: shared.fingerprint, source: shared.sourceOrigin, ...(shared.generated && { generated: true }) },
+          [`shareGroup:${origin}`]: shared.fingerprint,
+          ...(expectedBuild && { [`shareFingerprint:${origin}`]: expectedBuild }),
+        }),
       });
+      if (shared && !expectedBuild) await chrome.storage.local.remove(`shareFingerprint:${origin}`);
       if (!shared) await chrome.storage.local.remove(`shared:${url}`);
     } catch (error) {
       await chrome.declarativeNetRequest.updateDynamicRules({ removeRuleIds: [id], addRules: existing });
@@ -606,7 +612,7 @@ async function clearCache() {
     const all = await chrome.storage.local.get(null);
     await chrome.storage.local.set(Object.fromEntries(origins.map((origin) => [`epoch:${origin}`, (all[`epoch:${origin}`] ?? 0) + 1])));
     await clearRules();
-    await removeKeys('map:', 'shared:', 'shareFingerprint:', 'stale:', 'fileMeta:');
+    await removeKeys('map:', 'shared:', 'shareFingerprint:', 'shareGroup:', 'stale:', 'fileMeta:');
   });
   await pruneOldFiles(dir);
   await refreshBadge();
@@ -615,7 +621,9 @@ async function clearCache() {
 
 // 按站点显示的指纹算，不按文件名：分包文件各有各的哈希，文件名里不一定有这个指纹。
 // 共用指纹的站点一起清，只清一个的话，下次更新会从另一个站点把旧文件同步回来。没有指纹的站点只清自己。
-const buildScope = (site, sites) => (site.fingerprint ? sites.filter((item) => item.fingerprint === site.fingerprint) : [site]);
+const buildScope = (site, sites) => site.groupFingerprint
+  ? sites.filter((item) => item.groupFingerprint === site.groupFingerprint)
+  : site.fingerprint ? sites.filter((item) => !item.groupFingerprint && item.fingerprint === site.fingerprint) : [site];
 const buildFiles = (scope) => scope.reduce((sum, item) => sum + item.cached + item.pending.length, 0);
 
 // 待缓存记录也清掉：升级后旧文件可能已经下线，留着只会一直下载失败。
@@ -637,11 +645,23 @@ async function clearBuild(site) {
 const rebase = (url, from, to) => `${to}${url.slice(from.length)}`;
 const siteLabel = (origin) => origin; // 协议明确显示，端口使用 URL 规范化后的值。
 let ruleEdit = null;
-const shareSource = (sites, origin, fingerprint) => sites
-  .filter((site) => site.origin !== origin && !site.stale && site.fingerprint === fingerprint && site.cached)
-  .sort((a, b) => b.cached - a.cached)[0];
+function shareSource(sites, origin, fingerprint, targets = null) {
+  const target = sites.find((site) => site.origin === origin);
+  const observed = target?.observedFingerprint || target?.fingerprint;
+  const matches = (site) => Boolean(observed && site.fingerprint === observed);
+  return sites.filter((site) => site.origin !== origin && !site.stale && site.cached &&
+      (targets ? targets.includes(site.origin) : site.fingerprint === fingerprint))
+    .sort((a, b) => (targets ? Number(matches(b)) - Number(matches(a)) : 0) || b.cached - a.cached)[0];
+}
 
-async function shareTo(dir, source, target, map, fingerprint) {
+function incompatibleShare(rule, source, target) {
+  const expected = rule.generated ? source?.fingerprint : rule.fingerprint;
+  const observed = target.observedFingerprint || target.fingerprint;
+  return Boolean((expected && observed && expected !== observed) ||
+    (target.shareBlocked === rule.fingerprint && (!expected || target.observedFingerprint !== expected)));
+}
+
+async function shareTo(dir, source, target, map, fingerprint, generated = false) {
   let shared = 0;
   const all = await chrome.storage.local.get(null);
   for (const url of source.files) {
@@ -663,7 +683,8 @@ async function shareTo(dir, source, target, map, fingerprint) {
       if (!written || await digestOf(written) !== metadata.sha256) throw new Error('共享副本写入校验失败');
     }
     const snapshot = { epoch: target.epoch };
-    const provenance = { fingerprint, sourceOrigin: source.origin, sourceEpoch: source.epoch, sourceUrl: url, sourceFile: map[url] };
+    const provenance = { fingerprint, sourceOrigin: source.origin, sourceEpoch: source.epoch, sourceUrl: url, sourceFile: map[url],
+      ...(generated && { generated: true, buildFingerprint: source.fingerprint || null }) };
     if (await addRule(targetUrl, file, snapshot, metadata, provenance)) {
       map[targetUrl] = file;
       shared++;
@@ -680,11 +701,9 @@ async function applyShareRules(dir) {
       if (current?.stopped) return shared;
       const { map, sites } = await getState();
       const target = sites.find((site) => site.origin === origin);
-      const source = shareSource(sites, origin, rule.fingerprint);
-      if (!target?.enabled || !source || (target.observedFingerprint && target.observedFingerprint !== rule.fingerprint) ||
-          (target.fingerprint && target.fingerprint !== rule.fingerprint) ||
-          (target.shareBlocked === rule.fingerprint && target.observedFingerprint !== rule.fingerprint)) continue;
-      shared += await shareTo(dir, source, target, map, rule.fingerprint);
+      const source = shareSource(sites, origin, rule.fingerprint, rule.generated ? rule.targets : null);
+      if (!target?.enabled || !source || incompatibleShare(rule, source, target)) continue;
+      shared += await shareTo(dir, source, target, map, rule.fingerprint, rule.generated);
     }
   }
   return shared;
@@ -698,7 +717,9 @@ function parseOrigin(text) {
 }
 
 function parseRule() {
-  const fingerprint = $('rule-fingerprint').value.trim().toLowerCase();
+  const selected = $('rule-fingerprint').value.trim().toLowerCase();
+  if (ruleEdit && !selected) throw new Error('这条分组已不存在，请取消编辑后重新选择');
+  const fingerprint = selected || crypto.randomUUID().replaceAll('-', '');
   if (!/^[0-9a-f]{12,}$/.test(fingerprint)) throw new Error('指纹格式不对，应该是一串十六进制，比如 9ad31e451eb3dc38。');
   const entries = $('rule-targets').value.split(/[\s,，;；]+/).filter(Boolean);
   if (!entries.length) throw new Error('请至少填写一个站点。');
@@ -709,7 +730,8 @@ function parseRule() {
       throw new Error(`地址不对：${entry}`);
     }
   });
-  return { fingerprint, targets: [...new Set(targets)], note: $('rule-note').value.trim() };
+  return { fingerprint, targets: [...new Set(targets)], note: $('rule-note').value.trim(),
+    ...(!selected && { generated: true, newGroup: true }) };
 }
 
 // 协议、地址、端口分开填，也接受直接粘贴完整地址。
@@ -749,7 +771,7 @@ async function removeSite(origin) {
     await chrome.storage.local.set({ siteOrigins: all.siteOrigins.filter((item) => item !== origin), [`epoch:${origin}`]: (all[`epoch:${origin}`] ?? 0) + 1 });
     await clearRules(origin);
     await removeKeys(`map:${origin}/`, `seen:${origin}/`, `shared:${origin}/`);
-    await chrome.storage.local.remove(['stale', 'shareFingerprint', 'siteOff', 'shareBlocked'].map((key) => `${key}:${origin}`));
+    await chrome.storage.local.remove(['stale', 'shareFingerprint', 'shareGroup', 'siteOff', 'shareBlocked'].map((key) => `${key}:${origin}`));
     const kept = (all.shareRules || []).map((rule) => ({ ...rule, targets: rule.targets.filter((target) => target !== origin) })).filter((rule) => rule.targets.length);
     await chrome.storage.local.set({ shareRules: kept });
   });
@@ -777,7 +799,8 @@ async function setSiteEnabled(origin, enabled) {
   await chrome.storage.local.remove(`siteOff:${origin}`);
   const all = await chrome.storage.local.get(null);
   for (const url of urls) await addRule(url, map[url], { epoch: site.epoch }, all[`fileMeta:${map[url]}`],
-    all[`shared:${url}`] ? { fingerprint: all[`shared:${url}`].fingerprint || all[`shareFingerprint:${origin}`], sourceOrigin: origin, sourceEpoch: site.epoch, sourceUrl: url, sourceFile: map[url] } : null);
+    all[`shared:${url}`] ? { fingerprint: all[`shared:${url}`].fingerprint || all[`shareFingerprint:${origin}`], sourceOrigin: origin, sourceEpoch: site.epoch, sourceUrl: url, sourceFile: map[url],
+      ...(all[`shared:${url}`].generated && { generated: true, buildFingerprint: all[`shareFingerprint:${origin}`] || null }) } : null);
   await refreshBadge();
   $('status').textContent = `已打开 ${siteLabel(origin)}，恢复使用 ${urls.length} 个缓存文件。`;
 }
@@ -793,7 +816,9 @@ async function removeSharedTargetsState(fingerprint, targets, all) {
   await removeRulesFor(urls);
   await chrome.storage.local.remove(urls.flatMap((url) => [`shared:${url}`, `map:${url}`]));
   for (const origin of selected) {
-    if (all[`shareFingerprint:${origin}`] === fingerprint) await chrome.storage.local.remove(`shareFingerprint:${origin}`);
+    if ((all[`shareGroup:${origin}`] || all[`shareFingerprint:${origin}`]) === fingerprint) {
+      await chrome.storage.local.remove([`shareFingerprint:${origin}`, `shareGroup:${origin}`]);
+    }
   }
   if (selected.size) await chrome.storage.local.set(Object.fromEntries([...selected].map((origin) => [`epoch:${origin}`, (all[`epoch:${origin}`] ?? 0) + 1])));
 }
@@ -805,12 +830,17 @@ async function storeShareRule(rule, original = null) {
     const all = await chrome.storage.local.get(null);
     const shareRules = all.shareRules || [];
     const index = shareRules.findIndex((item) => item.fingerprint === rule.fingerprint);
+    if (rule.newGroup && index >= 0) throw new Error('分组标识冲突，请重新保存以生成新标识');
+    const generated = index >= 0 ? Boolean(shareRules[index].generated) : Boolean(rule.generated);
     const fingerprintNames = all.fingerprintNames || {};
     if (original && (original.fingerprint !== rule.fingerprint || index < 0 || !sameTargets(shareRules[index].targets, original.targets))) {
       throw new Error('这条规则已在其他管理页修改或删除，请取消编辑后重新打开');
     }
     const targets = [...new Set(rule.targets.map(parseOrigin))];
     if (!targets.length) throw new Error('请至少填写一个站点');
+    const conflict = shareRules.find((item) => item.fingerprint !== rule.fingerprint &&
+      (generated || item.generated) && item.targets.some((origin) => targets.includes(origin)));
+    if (conflict) throw new Error(`目标站点已属于“${fingerprintNames[conflict.fingerprint] || conflict.fingerprint}”分组，请先在原规则中移出该站点`);
     for (const origin of targets) {
       if (!(await chrome.permissions.contains({ origins: [`${origin}/*`] }))) throw new Error(`没有获得站点访问权限：${origin}`);
     }
@@ -821,14 +851,14 @@ async function storeShareRule(rule, original = null) {
     const removed = original ? original.targets.filter((origin) => !targets.includes(origin)) : [];
     if (removed.length) await removeSharedTargetsState(rule.fingerprint, removed, all);
     if (index >= 0) shareRules[index] = { ...shareRules[index], targets: original ? targets : [...new Set([...shareRules[index].targets, ...targets])] };
-    else shareRules.push({ fingerprint: rule.fingerprint, targets });
+    else shareRules.push({ fingerprint: rule.fingerprint, targets, ...(generated && { generated: true }) });
     if (nameChanged) {
       if (rule.note) fingerprintNames[rule.fingerprint] = rule.note;
       else delete fingerprintNames[rule.fingerprint];
     }
     await chrome.storage.local.set({ shareRules, fingerprintNames,
       siteOrigins: [...new Set([...(all.siteOrigins || []), ...targets])].sort() });
-    return { removed: removed.length };
+    return { removed: removed.length, rule: shareRules.find((item) => item.fingerprint === rule.fingerprint) };
   });
 }
 
@@ -836,7 +866,7 @@ function resetRuleForm() {
   ruleEdit = null;
   $('rule-form-title').textContent = '新增共享规则';
   $('rule-fingerprint').value = '';
-  $('rule-fingerprint').readOnly = false;
+  $('rule-fingerprint').disabled = false;
   $('rule-targets').value = $('rule-note').value = '';
   $('rule-save').textContent = '保存规则';
   $('rule-cancel').hidden = $('rule-editing').hidden = true;
@@ -847,7 +877,7 @@ function startRuleEditing(rule, names) {
   ruleEdit = { fingerprint: rule.fingerprint, targets: [...rule.targets], note: names[rule.fingerprint] || '' };
   $('rule-form-title').textContent = '编辑共享规则';
   $('rule-fingerprint').value = rule.fingerprint;
-  $('rule-fingerprint').readOnly = true;
+  $('rule-fingerprint').disabled = true;
   $('rule-targets').value = rule.targets.join('\n');
   $('rule-note').value = ruleEdit.note;
   $('rule-save').textContent = '保存修改';
@@ -860,6 +890,7 @@ function startRuleEditing(rule, names) {
 
 async function saveRule(rule, original = null) {
   const result = await storeShareRule(rule, original);
+  rule = result.rule;
   resetRuleForm();
   const saved = original ? '修改已保存' : '规则已保存';
   const removedNote = result.removed ? '已撤销移出站点的共享缓存。' : '';
@@ -867,7 +898,7 @@ async function saveRule(rule, original = null) {
   const { map, sites } = await getState();
   const needsSync = rule.targets.some((origin) => {
     const target = sites.find((site) => site.origin === origin);
-    const source = shareSource(sites, origin, rule.fingerprint);
+    const source = shareSource(sites, origin, rule.fingerprint, rule.generated ? rule.targets : null);
     return target?.enabled && source && source.files.some((url) => !(rebase(url, source.origin, origin) in map));
   });
   if (!needsSync) return;
@@ -989,7 +1020,7 @@ let armedClear = null; // 正在确认清空的站点，放在外面，重绘时
 
 function clearButton(site) {
   const button = el('button', 'site-clear', '清空');
-  button.title = site.fingerprint ? '清空这个指纹的缓存' : '清空这个站点的缓存';
+  button.title = site.groupFingerprint ? '清空这个分组的缓存' : site.fingerprint ? '清空这个指纹的缓存' : '清空这个站点的缓存';
   button.disabled = busy;
   button.addEventListener('click', () => {
     armedClear = armedClear === site.origin ? null : site.origin;
@@ -1027,7 +1058,8 @@ function renderSites(sites, names) {
     const name = el('div', 'site-name');
     name.append(el('b', 'mono', siteLabel(site.origin)));
     const build = el('div', 'site-build');
-    build.append(site.fingerprint ? fingerprintTag(site.fingerprint, names) : el('span', 'faint', site.cached || site.pending.length ? '未识别构建指纹，可独立缓存' : '打开站点后点更新，自动扫描资源'));
+    const displayFingerprint = site.groupFingerprint || site.fingerprint;
+    build.append(displayFingerprint ? fingerprintTag(displayFingerprint, names) : el('span', 'faint', site.cached || site.pending.length ? '未识别构建指纹，可独立缓存' : '打开站点后点更新，自动扫描资源'));
     name.append(build);
     row.title = `${site.origin}（${new URL(site.origin).port || (site.origin.startsWith('https:') ? '443' : '80')} 端口）`;
 
@@ -1068,9 +1100,9 @@ function targetStatus(rule, origin, map, sites) {
   const site = sites.find((s) => s.origin === origin);
   if (!site) return ['warn', '没有访问权限'];
   if (!site.enabled) return ['idle', '已关闭'];
-  if (site.stale || (site.shareBlocked === rule.fingerprint && site.observedFingerprint !== rule.fingerprint)) return ['warn', '版本已变化，等待确认'];
-  if (site.fingerprint && site.fingerprint !== rule.fingerprint) return ['warn', '实际指纹不同，已暂停'];
-  const source = shareSource(sites, origin, rule.fingerprint);
+  if (site.stale) return ['warn', '版本已变化，等待确认'];
+  const source = shareSource(sites, origin, rule.fingerprint, rule.generated ? rule.targets : null);
+  if (incompatibleShare(rule, source, site)) return ['warn', '实际构建不同或已暂停'];
   if (!source) return site.cached ? ['ok', '已缓存'] : ['idle', '等待缓存'];
   const missing = source.files.filter((url) => !(rebase(url, source.origin, origin) in map)).length;
   return missing ? ['idle', `待同步 ${missing}`] : ['ok', `已同步 ${source.cached}`];
@@ -1105,12 +1137,24 @@ function renderRules(rules, map, sites, names) {
     row.append(fingerprint, chips, actions);
     return row;
   }));
-  $('fingerprints').replaceChildren(...[...new Set(sites.map((s) => s.fingerprint).filter(Boolean))].map((value) => {
-    const option = el('option');
-    option.value = value;
-    if (names[value]) option.label = names[value];
-    return option;
-  }));
+  const selected = $('rule-fingerprint').value;
+  const choices = new Map(rules.map((rule) => [rule.fingerprint, names[rule.fingerprint] || '未命名分组']));
+  for (const site of sites) if (site.fingerprint && !choices.has(site.fingerprint)) choices.set(site.fingerprint, names[site.fingerprint] || '已有构建指纹');
+  const signature = JSON.stringify([...choices]);
+  if ($('rule-fingerprint').dataset.choices !== signature) {
+    const create = el('option', '', '新建分组（自动生成标识）');
+    create.value = '';
+    $('rule-fingerprint').replaceChildren(create, ...[...choices].map(([value, name]) => {
+      const option = el('option');
+      option.value = value;
+      option.textContent = `${name} · ${value}`;
+      option.dataset.note = names[value] || '';
+      return option;
+    }));
+    if (choices.has(selected)) $('rule-fingerprint').value = selected;
+    $('rule-fingerprint').dataset.choices = signature;
+  }
+  $('rule-fingerprint').disabled = busy || Boolean(ruleEdit);
 }
 
 let busy = false;
@@ -1133,6 +1177,7 @@ async function run(action) {
   busy = true;
   $('update').disabled = $('clear').disabled = $('rule-save').disabled = $('site-add').disabled = true;
   $('rule-cancel').disabled = true;
+  $('rule-fingerprint').disabled = true;
   showFailures([]);
   try {
     await initializeCachePolicy();
@@ -1147,6 +1192,7 @@ async function run(action) {
     $('stop').disabled = true;
     $('update').disabled = $('clear').disabled = $('rule-save').disabled = $('site-add').disabled = false;
     $('rule-cancel').disabled = false;
+    $('rule-fingerprint').disabled = Boolean(ruleEdit);
     await render();
   }
 }
@@ -1174,6 +1220,9 @@ $('rule-save').addEventListener('click', async () => {
   }
 });
 $('rule-cancel').addEventListener('click', () => { resetRuleForm(); scheduleRender(); });
+$('rule-fingerprint').addEventListener('change', () => {
+  if (!ruleEdit) $('rule-note').value = $('rule-fingerprint').selectedOptions[0]?.dataset.note || '';
+});
 $('stop').addEventListener('click', () => { if (current) current.stopped = true; });
 $('update').addEventListener('click', () => run(update));
 $('clear').addEventListener('click', () => run(clearCache));
