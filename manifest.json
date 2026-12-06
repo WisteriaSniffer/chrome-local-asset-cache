@@ -1,0 +1,31 @@
+{
+  "manifest_version": 3,
+  "name": "静态资源缓存",
+  "version": "1.9.2",
+  "description": "把指定站点的静态 JS/CSS/字体保存到本地。图片保持站点原有加载方式，避免影响验证码。",
+  "minimum_chrome_version": "140",
+  "icons": {
+    "16": "icons/icon-16.png",
+    "32": "icons/icon-32.png",
+    "48": "icons/icon-48.png",
+    "128": "icons/icon-128.png"
+  },
+  "permissions": ["declarativeNetRequestWithHostAccess", "webRequest", "storage", "scripting"],
+  "host_permissions": [],
+  "optional_host_permissions": ["https://*/*", "http://*/*"],
+  "background": { "service_worker": "background.js", "type": "module" },
+  "action": {
+    "default_title": "静态资源缓存",
+    "default_icon": {
+      "16": "icons/icon-16.png",
+      "20": "icons/icon-20.png",
+      "24": "icons/icon-24.png",
+      "32": "icons/icon-32.png",
+      "48": "icons/icon-48.png",
+      "64": "icons/icon-64.png"
+    }
+  },
+  "web_accessible_resources": [
+    { "resources": ["cache/*"], "matches": ["https://*/*", "http://*/*"], "use_dynamic_url": true }
+  ]
+}

@@ -1,0 +1,16 @@
+# 本地缓存的静态资源（保留 README.txt 作为目录占位，避免扩展加载报错）
+cache/*
+!cache/README.txt
+
+# macOS 系统文件
+.DS_Store
+.AppleDouble
+.LSOverride
+
+# 编辑器与临时文件
+*.swp
+*.swo
+*~
+.vscode/
+.idea/
+node_modules/
